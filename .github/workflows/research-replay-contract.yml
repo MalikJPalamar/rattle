@@ -1,0 +1,196 @@
+name: Generic replay transition contract
+on:
+  push:
+    branches: [research/replay-contract-20261224]
+    paths: [.github/workflows/research-replay-contract.yml]
+permissions: {}
+concurrency:
+  group: research-replay-contract
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Verify disposable runner and allocate temporary swap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = x86_64
+          grep -qw avx2 /proc/cpuinfo
+          nproc; free -m; df -h /mnt
+          test "$(df -PB1 /mnt | awk 'NR==2 {print $4}')" -ge 48318382080
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/rattle-research
+          sudo fallocate -l 24G /mnt/rattle-research.swap
+          sudo chmod 0600 /mnt/rattle-research.swap
+          sudo mkswap /mnt/rattle-research.swap
+          sudo swapon /mnt/rattle-research.swap
+          free -m; df -h /mnt
+          command -v rustup
+          command -v gcc
+          if ! command -v musl-gcc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends musl-tools
+          fi
+      - name: Fetch and verify exact original public source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git -c credential.helper= -c core.hooksPath=/dev/null init /mnt/rattle-research/source
+          git -C /mnt/rattle-research/source -c credential.helper= fetch --depth 1 https://github.com/anthropics/rattle.git 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          git -C /mnt/rattle-research/source -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git -C /mnt/rattle-research/source rev-parse HEAD)" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -z "$(git -C /mnt/rattle-research/source status --porcelain)"
+      - name: Bootstrap upstream compiler (research only)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -m 0700 /mnt/rattle-research/home
+          export CLEAN_HOME=/mnt/rattle-research/home
+          export CLEAN_PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+          cd /mnt/rattle-research/source/antt
+          env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" rustup target add x86_64-unknown-linux-musl
+          cd ../rattle
+          timeout --kill-after=2m 300m env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" bash ./bootstrap.sh
+          test -f build/rattle && test ! -L build/rattle
+          sha256sum build/rattle
+          cmp build/stage4/rattle build/stage5/rattle
+          echo "source bootstrap and final executable equality passed"
+      - name: Prove and run positive local transition
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd /mnt/rattle-research/source/rattle
+          command -v bazel
+          d=tests/research_replay_contract
+          test ! -e "$d"
+          mkdir -p "$d"/{src,specs,proofs}
+          cat >"$d/BUILD.bazel" <<'BZL'
+          load("//bazel:rules.bzl", "rattle_library", "rattle_test")
+          rattle_library(
+              name = "replay_contract",
+              deps = ["//library/std"],
+          )
+          rattle_test(
+              name = "replay_contract_test",
+              size = "small",
+              crate = ":replay_contract",
+          )
+          BZL
+          cat >"$d/specs/Lib.antt" <<'ANTT'
+          from Prim.Native.Nat use ℕ
+          from native.Bool use ltb
+          from std.Bool use cond
+
+          -- Encoded result: upper bits nonzero = completed; bit 0 = emit.
+          -- A zero state is fresh; nonzero is already completed.
+          abbrev pub step : ℕ → ℕ → ℕ
+          step x y = cond (ltb x y) 3 2
+          ANTT
+          cat >"$d/proofs/Lib.antt" <<'ANTT'
+          from RattleGenerated.Prelude use ThisTarget
+          mod proofs ⦃this_target : ThisTarget⦄ where
+
+          use Rattle.replay_contract.crate.needs as needs
+          from std.Logic use inl, inr
+          pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+          pub transition {𝓁} : needs.transition-needs {𝓁}
+          transition = record { returns = λ known. elim known.if-x-y.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+          ANTT
+          cat >"$d/src/lib.rt" <<'RATTLE'
+          // Pure transition for one fictional key. No IO, storage or network.
+          // y is the fixed threshold 1. Return 3 = completed+emit,
+          // return 2 = completed+no emit. Shift right by one gives state.
+          // Both 4 and 5 also encode completed, but are not canonical.
+          #[total]
+          pub fn transition(x: u8, y: u8) -> u8
+              requires { y ≡ 1 }
+              ensures { result ≡ specs.step x y }
+          {
+              if x < y { 3 } else { 2 }
+          }
+
+          #[test]
+          fn fresh_returns_emit_and_completed() {
+              assert!(transition(0, 1) == 3);
+          }
+
+          #[test]
+          fn completed_does_not_emit() {
+              assert!(transition(1, 1) == 2);
+              assert!(transition(255, 1) == 2);
+          }
+
+          #[test]
+          fn feed_completed_state_back() {
+              let first = transition(0, 1);
+              assert!(first == 3);
+              assert!(transition(first >> 1, 1) == 2);
+          }
+          RATTLE
+          python3 - <<'PY'
+          # Independent reference, not a Rattle proof.
+          expected = lambda state: (1, int(state == 0))
+          positive = lambda state: 3 if state == 0 else 2
+          replay = lambda state: 3 if state == 0 else 5
+          deny_all = lambda state: 4 if state == 0 else 2
+          for state in range(256):
+              encoded = positive(state)
+              assert (int(encoded >> 1 != 0), encoded & 1) == expected(state)
+          assert replay(1) & 1 == 1 and replay(1) >> 1 != 0
+          assert deny_all(0) & 1 == 0 and deny_all(0) >> 1 != 0
+          print("Reference only: 256 positive states; replay and deny-all semantic witnesses.")
+          PY
+          sha256sum "$d/BUILD.bazel" "$d/src/lib.rt" "$d/specs/Lib.antt" "$d/proofs/Lib.antt"
+          cp "$d/src/lib.rt" /mnt/rattle-research/positive.rt
+          sha256sum "$d/specs/Lib.antt" "$d/proofs/Lib.antt" > /mnt/rattle-research/spec-proof.sha256
+          cleanhome=/mnt/rattle-research/home
+          timeout --kill-after=1m 30m env -i HOME="$cleanhome" PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" LANG=C RUSTUP_HOME="$cleanhome/rustup" CARGO_HOME="$cleanhome/cargo" bazel --output_user_root=/mnt/rattle-research/bazel test --define checked=off --nocache_test_results --test_output=all //tests/research_replay_contract:replay_contract_test
+          echo "POSITIVE_BUILD_AND_TEST_EXIT_0"
+      - name: Same-contract negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /mnt/rattle-research/source/rattle
+          d=tests/research_replay_contract
+          cleanhome=/mnt/rattle-research/home
+          trap 'cp /mnt/rattle-research/positive.rt "$d/src/lib.rt"' EXIT
+          for variant in replay deny_all; do
+            python3 - "$variant" "$d/src/lib.rt" <<'PY'
+          import sys
+          from pathlib import Path
+          original = Path('/mnt/rattle-research/positive.rt').read_text()
+          target = Path(sys.argv[2])
+          old = 'if x < y { 3 } else { 2 }'
+          variant = {'replay':'if x < y { 3 } else { 5 }', 'deny_all':'if x < y { 4 } else { 2 }'}[sys.argv[1]]
+          assert original.count(old) == 1
+          target.write_text(original.replace(old, variant))
+          PY
+            sha256sum -c /mnt/rattle-research/spec-proof.sha256
+            diff -u /mnt/rattle-research/positive.rt "$d/src/lib.rt" || test "$?" -eq 1
+            set +e
+            timeout --kill-after=1m 6m env -i HOME="$cleanhome" PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" LANG=C RUSTUP_HOME="$cleanhome/rustup" CARGO_HOME="$cleanhome/cargo" bazel --output_user_root=/mnt/rattle-research/bazel build --define checked=off //tests/research_replay_contract:replay_contract >"/mnt/rattle-research/$variant.log" 2>&1
+            rc=$?
+            set -e
+            cat "/mnt/rattle-research/$variant.log"
+            echo "NEGATIVE_BUILD $variant EXIT=$rc"
+            if [[ "$rc" -eq 0 || "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+              echo "Not a qualifying proof rejection: $variant"
+              exit 1
+            fi
+            # Nonzero is necessary, never sufficient. Require signs of a
+            # proof diagnostic and manually review its exact unsatisfied goal.
+            grep -Eiq 'grind_qf|unsolved goal|Goal \(normal form\)|could not prove|cannot prove' "/mnt/rattle-research/$variant.log"
+            grep -Eiq 'transition|replay_contract' "/mnt/rattle-research/$variant.log"
+            echo "NEGATIVE_DIAGNOSTIC_CANDIDATE $variant (independent review required)"
+          done
+          echo "Both mutations rejected; exact proof diagnostics require independent review."
+          # Witnesses: when x=1,y=1, output 5 has emit bit 1; when
+          # x=0,y=1, output 4 has emit bit 0. Both retain completed state.
+      - name: Release only this job's temporary swap
+        if: always()
+        shell: bash
+        run: |
+          if grep -Fq /mnt/rattle-research.swap /proc/swaps; then sudo swapoff /mnt/rattle-research.swap; fi
+          if test -f /mnt/rattle-research.swap; then sudo rm /mnt/rattle-research.swap; fi
