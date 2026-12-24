@@ -1,0 +1,75 @@
+name: Isolated upstream source bootstrap
+on:
+  push:
+    branches: [research/source-bootstrap-20261224]
+    paths: [.github/workflows/research-source-bootstrap.yml]
+permissions: {}
+concurrency:
+  group: research-source-bootstrap
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Verify disposable runner and allocate temporary swap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = x86_64
+          grep -qw avx2 /proc/cpuinfo
+          nproc; free -m; df -h /mnt
+          test "$(df -PB1 /mnt | awk 'NR==2 {print $4}')" -ge 48318382080
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/rattle-research
+          sudo fallocate -l 24G /mnt/rattle-research.swap
+          sudo chmod 0600 /mnt/rattle-research.swap
+          sudo mkswap /mnt/rattle-research.swap
+          sudo swapon /mnt/rattle-research.swap
+          free -m; df -h /mnt
+          command -v rustup
+          command -v gcc
+          if ! command -v musl-gcc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends musl-tools
+          fi
+      - name: Fetch and verify exact original public source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git -c credential.helper= -c core.hooksPath=/dev/null init /mnt/rattle-research/source
+          git -C /mnt/rattle-research/source -c credential.helper= fetch --depth 1 https://github.com/anthropics/rattle.git 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          git -C /mnt/rattle-research/source -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git -C /mnt/rattle-research/source rev-parse HEAD)" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -z "$(git -C /mnt/rattle-research/source status --porcelain)"
+      - name: Bootstrap upstream compiler (research only)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -m 0700 /mnt/rattle-research/home
+          export CLEAN_HOME=/mnt/rattle-research/home
+          export CLEAN_PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+          cd /mnt/rattle-research/source/antt
+          env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" rustup target add x86_64-unknown-linux-musl
+          cd ../rattle
+          timeout --kill-after=2m 300m env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" bash ./bootstrap.sh
+          test -f build/rattle && test ! -L build/rattle
+          sha256sum build/rattle
+          cmp build/stage4/rattle build/stage5/rattle
+          echo "source bootstrap and final executable equality passed"
+      - name: Trusted upstream proof smoke (if Bazel available)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd /mnt/rattle-research/source/rattle
+          if ! command -v bazel; then
+            echo "Bazel smoke not run: no installed Bazel launcher"
+            exit 0
+          fi
+          cleanhome=/mnt/rattle-research/home
+          timeout --kill-after=1m 22m env -i HOME="$cleanhome" PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" LANG=C RUSTUP_HOME="$cleanhome/rustup" CARGO_HOME="$cleanhome/cargo" bazel --output_user_root=/mnt/rattle-research/bazel test //tests/runner/stack:stack_test
+      - name: Release only this job's temporary swap
+        if: always()
+        shell: bash
+        run: |
+          if grep -Fq /mnt/rattle-research.swap /proc/swaps; then sudo swapoff /mnt/rattle-research.swap; fi
+          if test -f /mnt/rattle-research.swap; then sudo rm /mnt/rattle-research.swap; fi
