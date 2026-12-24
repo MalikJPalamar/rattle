@@ -1,0 +1,155 @@
+name: Finite contract evaluation batch
+on:
+  push:
+    branches: [research/finite-contracts-20261224]
+    paths: [.github/workflows/research-finite-contracts.yml]
+permissions: {}
+concurrency:
+  group: research-finite-contracts
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Verify disposable runner and allocate temporary swap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = x86_64
+          grep -qw avx2 /proc/cpuinfo
+          nproc; free -m; df -h /mnt
+          test "$(df -PB1 /mnt | awk 'NR==2 {print $4}')" -ge 48318382080
+          sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /mnt/rattle-research
+          sudo fallocate -l 24G /mnt/rattle-research.swap
+          sudo chmod 0600 /mnt/rattle-research.swap
+          sudo mkswap /mnt/rattle-research.swap
+          sudo swapon /mnt/rattle-research.swap
+          free -m; df -h /mnt
+          command -v rustup
+          command -v gcc
+          if ! command -v musl-gcc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends musl-tools
+          fi
+      - name: Fetch and verify exact original public source
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git -c credential.helper= -c core.hooksPath=/dev/null init /mnt/rattle-research/source
+          git -C /mnt/rattle-research/source -c credential.helper= fetch --depth 1 https://github.com/anthropics/rattle.git 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          git -C /mnt/rattle-research/source -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git -C /mnt/rattle-research/source rev-parse HEAD)" = 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          test -z "$(git -C /mnt/rattle-research/source status --porcelain)"
+      - name: Bootstrap upstream compiler (research only)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -m 0700 /mnt/rattle-research/home
+          export CLEAN_HOME=/mnt/rattle-research/home
+          export CLEAN_PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+          cd /mnt/rattle-research/source/antt
+          env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" rustup target add x86_64-unknown-linux-musl
+          cd ../rattle
+          timeout --kill-after=2m 300m env -i HOME="$CLEAN_HOME" PATH="$CLEAN_PATH" LANG=C RUSTUP_HOME="$CLEAN_HOME/rustup" CARGO_HOME="$CLEAN_HOME/cargo" bash ./bootstrap.sh
+          test -f build/rattle && test ! -L build/rattle
+          sha256sum build/rattle
+          cmp build/stage4/rattle build/stage5/rattle
+          echo "source bootstrap and final executable equality passed"
+      - name: Generate ten independent bounded case fixtures
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd /mnt/rattle-research/source/rattle
+          cat >/mnt/rattle-research/cases.json <<'JSON'
+          [{"name":"permit","args":["approved","spent","digest","online"],"limits":[2,2,2,2],"body":"if approved < 1 { return 0; }\nif 0 < spent { return 0; }\nif digest < 1 { return 0; }\nif online < 1 { return 0; }\n1","spec":"cond (ltb approved 1) 0 (cond (ltb spent 1) (cond (ltb digest 1) 0 (cond (ltb online 1) 0 1)) 0)","needle":"if 0 < spent { return 0; }","replacement":"if 1 < spent { return 0; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],0],[[0,1,0,0],0],[[0,1,0,1],0],[[0,1,1,0],0],[[0,1,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],1],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],0]],"witness":[[1,1,1,1],0,1]},{"name":"release_gate","args":["reviewed","tests","provenance","approved"],"limits":[2,2,2,2],"body":"if reviewed < 1 { return 0; }\nif tests < 1 { return 0; }\nif provenance < 1 { return 0; }\nif approved < 1 { return 0; }\n1","spec":"cond (ltb reviewed 1) 0 (cond (ltb tests 1) 0 (cond (ltb provenance 1) 0 (cond (ltb approved 1) 0 1)))","needle":"if provenance < 1 { return 0; }","replacement":"if provenance < 1 { return approved; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],0],[[0,1,0,0],0],[[0,1,0,1],0],[[0,1,1,0],0],[[0,1,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],0],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],1]],"witness":[[1,1,0,1],0,1]},{"name":"weighted","args":["score","weight","verified"],"limits":[5,5,2],"body":"if verified < 1 { return 0; }\nscore * weight","spec":"cond (ltb verified 1) 0 (cond (ltb weight 1) 0 (cond (ltb weight 2) score (cond (ltb weight 3) (score + score) (cond (ltb weight 4) (score + score + score) (score + score + score + score)))))","needle":"if verified < 1 { return 0; }","replacement":"if verified < 1 { return score * weight; }","rows":[[[0,0,0],0],[[0,0,1],0],[[0,1,0],0],[[0,1,1],0],[[0,2,0],0],[[0,2,1],0],[[0,3,0],0],[[0,3,1],0],[[0,4,0],0],[[0,4,1],0],[[1,0,0],0],[[1,0,1],0],[[1,1,0],0],[[1,1,1],1],[[1,2,0],0],[[1,2,1],2],[[1,3,0],0],[[1,3,1],3],[[1,4,0],0],[[1,4,1],4],[[2,0,0],0],[[2,0,1],0],[[2,1,0],0],[[2,1,1],2],[[2,2,0],0],[[2,2,1],4],[[2,3,0],0],[[2,3,1],6],[[2,4,0],0],[[2,4,1],8],[[3,0,0],0],[[3,0,1],0],[[3,1,0],0],[[3,1,1],3],[[3,2,0],0],[[3,2,1],6],[[3,3,0],0],[[3,3,1],9],[[3,4,0],0],[[3,4,1],12],[[4,0,0],0],[[4,0,1],0],[[4,1,0],0],[[4,1,1],4],[[4,2,0],0],[[4,2,1],8],[[4,3,0],0],[[4,3,1],12],[[4,4,0],0],[[4,4,1],16]],"witness":[[1,1,0],0,1]},{"name":"typed_edge","args":["a","b","relation","provenance"],"limits":[3,3,2,2],"body":"if provenance < 1 { return 0; }\nif relation < 1 {\n    if 0 < a { return 0; }\n    if b < 1 { return 0; }\n    if b < 2 { return 1; }\n    return 0;\n}\nif a < 1 { return 0; }\nif 1 < a { return 0; }\nif b < 2 { return 0; }\n1","spec":"cond (ltb provenance 1) 0 (cond (ltb relation 1) (cond (ltb a 1) (cond (ltb b 1) 0 (cond (ltb b 2) 1 0)) 0) (cond (ltb a 1) 0 (cond (ltb a 2) (cond (ltb b 2) 0 1) 0)))","needle":"if provenance < 1 { return 0; }","replacement":"if 1 < provenance { return 0; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],0],[[0,1,0,0],0],[[0,1,0,1],1],[[0,1,1,0],0],[[0,1,1,1],0],[[0,2,0,0],0],[[0,2,0,1],0],[[0,2,1,0],0],[[0,2,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],0],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],0],[[1,2,0,0],0],[[1,2,0,1],0],[[1,2,1,0],0],[[1,2,1,1],1],[[2,0,0,0],0],[[2,0,0,1],0],[[2,0,1,0],0],[[2,0,1,1],0],[[2,1,0,0],0],[[2,1,0,1],0],[[2,1,1,0],0],[[2,1,1,1],0],[[2,2,0,0],0],[[2,2,0,1],0],[[2,2,1,0],0],[[2,2,1,1],0]],"witness":[[0,1,0,0],0,1]},{"name":"publish_gate","args":["ready","accessible","approved","same_preview","rollback"],"limits":[2,2,2,2,2],"body":"if ready < 1 { return 0; }\nif accessible < 1 { return 0; }\nif approved < 1 { return 0; }\nif same_preview < 1 { return 0; }\nif rollback < 1 { return 0; }\n1","spec":"cond (ltb ready 1) 0 (cond (ltb accessible 1) 0 (cond (ltb approved 1) 0 (cond (ltb same_preview 1) 0 (cond (ltb rollback 1) 0 1))))","needle":"if same_preview < 1 { return 0; }","replacement":"if same_preview < 1 { return rollback; }","rows":[[[0,0,0,0,0],0],[[0,0,0,0,1],0],[[0,0,0,1,0],0],[[0,0,0,1,1],0],[[0,0,1,0,0],0],[[0,0,1,0,1],0],[[0,0,1,1,0],0],[[0,0,1,1,1],0],[[0,1,0,0,0],0],[[0,1,0,0,1],0],[[0,1,0,1,0],0],[[0,1,0,1,1],0],[[0,1,1,0,0],0],[[0,1,1,0,1],0],[[0,1,1,1,0],0],[[0,1,1,1,1],0],[[1,0,0,0,0],0],[[1,0,0,0,1],0],[[1,0,0,1,0],0],[[1,0,0,1,1],0],[[1,0,1,0,0],0],[[1,0,1,0,1],0],[[1,0,1,1,0],0],[[1,0,1,1,1],0],[[1,1,0,0,0],0],[[1,1,0,0,1],0],[[1,1,0,1,0],0],[[1,1,0,1,1],0],[[1,1,1,0,0],0],[[1,1,1,0,1],0],[[1,1,1,1,0],0],[[1,1,1,1,1],1]],"witness":[[1,1,1,0,1],0,1]},{"name":"tenant_gate","args":["a","b","scope","active"],"limits":[3,3,2,2],"body":"if scope < 1 { return 0; }\nif active < 1 { return 0; }\nif a < b { return 0; }\nif b < a { return 0; }\n1","spec":"cond (ltb a b) 0 (cond (ltb b a) 0 (cond (ltb scope 1) 0 (cond (ltb active 1) 0 1)))","needle":"if a < b { return 0; }","replacement":"if a < b { return 1; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],1],[[0,1,0,0],0],[[0,1,0,1],0],[[0,1,1,0],0],[[0,1,1,1],0],[[0,2,0,0],0],[[0,2,0,1],0],[[0,2,1,0],0],[[0,2,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],0],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],1],[[1,2,0,0],0],[[1,2,0,1],0],[[1,2,1,0],0],[[1,2,1,1],0],[[2,0,0,0],0],[[2,0,0,1],0],[[2,0,1,0],0],[[2,0,1,1],0],[[2,1,0,0],0],[[2,1,0,1],0],[[2,1,1,0],0],[[2,1,1,1],0],[[2,2,0,0],0],[[2,2,0,1],0],[[2,2,1,0],0],[[2,2,1,1],1]],"witness":[[0,1,1,1],0,1]},{"name":"provider_gate","args":["requested","actual","enabled","healthy"],"limits":[3,3,2,2],"body":"if enabled < 1 { return 0; }\nif healthy < 1 { return 0; }\nif requested < actual { return 0; }\nif actual < requested { return 0; }\n1","spec":"cond (ltb requested actual) 0 (cond (ltb actual requested) 0 (cond (ltb enabled 1) 0 (cond (ltb healthy 1) 0 1)))","needle":"if requested < actual { return 0; }","replacement":"if requested < actual { return 1; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],1],[[0,1,0,0],0],[[0,1,0,1],0],[[0,1,1,0],0],[[0,1,1,1],0],[[0,2,0,0],0],[[0,2,0,1],0],[[0,2,1,0],0],[[0,2,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],0],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],1],[[1,2,0,0],0],[[1,2,0,1],0],[[1,2,1,0],0],[[1,2,1,1],0],[[2,0,0,0],0],[[2,0,0,1],0],[[2,0,1,0],0],[[2,0,1,1],0],[[2,1,0,0],0],[[2,1,0,1],0],[[2,1,1,0],0],[[2,1,1,1],0],[[2,2,0,0],0],[[2,2,0,1],0],[[2,2,1,0],0],[[2,2,1,1],1]],"witness":[[0,1,1,1],0,1]},{"name":"mission_gate","args":["a","b","approved"],"limits":[4,4,2],"body":"if a < 1 {\n    if b < 1 { return 0; }\n    if b < 2 { return 1; }\n    return 0;\n}\nif a < 2 {\n    if b < 2 { return 0; }\n    if b < 3 { return approved; }\n    return 0;\n}\nif a < 3 {\n    if b < 3 { return 0; }\n    return 1;\n}\n0","spec":"cond (ltb a 1) (cond (ltb b 1) 0 (cond (ltb b 2) 1 0)) (cond (ltb a 2) (cond (ltb b 2) 0 (cond (ltb b 3) approved 0)) (cond (ltb a 3) (cond (ltb b 3) 0 1) 0))","needle":"if b < 3 { return approved; }","replacement":"if b < 3 { return 1; }","rows":[[[0,0,0],0],[[0,0,1],0],[[0,1,0],1],[[0,1,1],1],[[0,2,0],0],[[0,2,1],0],[[0,3,0],0],[[0,3,1],0],[[1,0,0],0],[[1,0,1],0],[[1,1,0],0],[[1,1,1],0],[[1,2,0],0],[[1,2,1],1],[[1,3,0],0],[[1,3,1],0],[[2,0,0],0],[[2,0,1],0],[[2,1,0],0],[[2,1,1],0],[[2,2,0],0],[[2,2,1],0],[[2,3,0],1],[[2,3,1],1],[[3,0,0],0],[[3,0,1],0],[[3,1,0],0],[[3,1,1],0],[[3,2,0],0],[[3,2,1],0],[[3,3,0],0],[[3,3,1],0]],"witness":[[1,2,0],0,1]},{"name":"budget_gate","args":["used","increment","cap"],"limits":[6,6,6],"body":"if cap < used { return 0; }\nif cap - used < increment { return 0; }\n1","spec":"cond (ltb cap (used + increment)) 0 1","needle":"if cap - used < increment { return 0; }","replacement":"if cap < increment { return 0; }","rows":[[[0,0,0],1],[[0,0,1],1],[[0,0,2],1],[[0,0,3],1],[[0,0,4],1],[[0,0,5],1],[[0,1,0],0],[[0,1,1],1],[[0,1,2],1],[[0,1,3],1],[[0,1,4],1],[[0,1,5],1],[[0,2,0],0],[[0,2,1],0],[[0,2,2],1],[[0,2,3],1],[[0,2,4],1],[[0,2,5],1],[[0,3,0],0],[[0,3,1],0],[[0,3,2],0],[[0,3,3],1],[[0,3,4],1],[[0,3,5],1],[[0,4,0],0],[[0,4,1],0],[[0,4,2],0],[[0,4,3],0],[[0,4,4],1],[[0,4,5],1],[[0,5,0],0],[[0,5,1],0],[[0,5,2],0],[[0,5,3],0],[[0,5,4],0],[[0,5,5],1],[[1,0,0],0],[[1,0,1],1],[[1,0,2],1],[[1,0,3],1],[[1,0,4],1],[[1,0,5],1],[[1,1,0],0],[[1,1,1],0],[[1,1,2],1],[[1,1,3],1],[[1,1,4],1],[[1,1,5],1],[[1,2,0],0],[[1,2,1],0],[[1,2,2],0],[[1,2,3],1],[[1,2,4],1],[[1,2,5],1],[[1,3,0],0],[[1,3,1],0],[[1,3,2],0],[[1,3,3],0],[[1,3,4],1],[[1,3,5],1],[[1,4,0],0],[[1,4,1],0],[[1,4,2],0],[[1,4,3],0],[[1,4,4],0],[[1,4,5],1],[[1,5,0],0],[[1,5,1],0],[[1,5,2],0],[[1,5,3],0],[[1,5,4],0],[[1,5,5],0],[[2,0,0],0],[[2,0,1],0],[[2,0,2],1],[[2,0,3],1],[[2,0,4],1],[[2,0,5],1],[[2,1,0],0],[[2,1,1],0],[[2,1,2],0],[[2,1,3],1],[[2,1,4],1],[[2,1,5],1],[[2,2,0],0],[[2,2,1],0],[[2,2,2],0],[[2,2,3],0],[[2,2,4],1],[[2,2,5],1],[[2,3,0],0],[[2,3,1],0],[[2,3,2],0],[[2,3,3],0],[[2,3,4],0],[[2,3,5],1],[[2,4,0],0],[[2,4,1],0],[[2,4,2],0],[[2,4,3],0],[[2,4,4],0],[[2,4,5],0],[[2,5,0],0],[[2,5,1],0],[[2,5,2],0],[[2,5,3],0],[[2,5,4],0],[[2,5,5],0],[[3,0,0],0],[[3,0,1],0],[[3,0,2],0],[[3,0,3],1],[[3,0,4],1],[[3,0,5],1],[[3,1,0],0],[[3,1,1],0],[[3,1,2],0],[[3,1,3],0],[[3,1,4],1],[[3,1,5],1],[[3,2,0],0],[[3,2,1],0],[[3,2,2],0],[[3,2,3],0],[[3,2,4],0],[[3,2,5],1],[[3,3,0],0],[[3,3,1],0],[[3,3,2],0],[[3,3,3],0],[[3,3,4],0],[[3,3,5],0],[[3,4,0],0],[[3,4,1],0],[[3,4,2],0],[[3,4,3],0],[[3,4,4],0],[[3,4,5],0],[[3,5,0],0],[[3,5,1],0],[[3,5,2],0],[[3,5,3],0],[[3,5,4],0],[[3,5,5],0],[[4,0,0],0],[[4,0,1],0],[[4,0,2],0],[[4,0,3],0],[[4,0,4],1],[[4,0,5],1],[[4,1,0],0],[[4,1,1],0],[[4,1,2],0],[[4,1,3],0],[[4,1,4],0],[[4,1,5],1],[[4,2,0],0],[[4,2,1],0],[[4,2,2],0],[[4,2,3],0],[[4,2,4],0],[[4,2,5],0],[[4,3,0],0],[[4,3,1],0],[[4,3,2],0],[[4,3,3],0],[[4,3,4],0],[[4,3,5],0],[[4,4,0],0],[[4,4,1],0],[[4,4,2],0],[[4,4,3],0],[[4,4,4],0],[[4,4,5],0],[[4,5,0],0],[[4,5,1],0],[[4,5,2],0],[[4,5,3],0],[[4,5,4],0],[[4,5,5],0],[[5,0,0],0],[[5,0,1],0],[[5,0,2],0],[[5,0,3],0],[[5,0,4],0],[[5,0,5],1],[[5,1,0],0],[[5,1,1],0],[[5,1,2],0],[[5,1,3],0],[[5,1,4],0],[[5,1,5],0],[[5,2,0],0],[[5,2,1],0],[[5,2,2],0],[[5,2,3],0],[[5,2,4],0],[[5,2,5],0],[[5,3,0],0],[[5,3,1],0],[[5,3,2],0],[[5,3,3],0],[[5,3,4],0],[[5,3,5],0],[[5,4,0],0],[[5,4,1],0],[[5,4,2],0],[[5,4,3],0],[[5,4,4],0],[[5,4,5],0],[[5,5,0],0],[[5,5,1],0],[[5,5,2],0],[[5,5,3],0],[[5,5,4],0],[[5,5,5],0]],"witness":[[1,1,1],0,1]},{"name":"recovery_gate","args":["pending","committed","approved","scope"],"limits":[2,2,2,2],"body":"if pending < 1 { return 0; }\nif 0 < committed { return 0; }\nif approved < 1 { return 0; }\nif scope < 1 { return 0; }\n1","spec":"cond (ltb pending 1) 0 (cond (ltb committed 1) (cond (ltb approved 1) 0 (cond (ltb scope 1) 0 1)) 0)","needle":"if 0 < committed { return 0; }","replacement":"if 1 < committed { return 0; }","rows":[[[0,0,0,0],0],[[0,0,0,1],0],[[0,0,1,0],0],[[0,0,1,1],0],[[0,1,0,0],0],[[0,1,0,1],0],[[0,1,1,0],0],[[0,1,1,1],0],[[1,0,0,0],0],[[1,0,0,1],0],[[1,0,1,0],0],[[1,0,1,1],1],[[1,1,0,0],0],[[1,1,0,1],0],[[1,1,1,0],0],[[1,1,1,1],0]],"witness":[[1,1,1,1],0,1]}]
+          JSON
+          python3 - <<'PY'
+          import json, hashlib, pathlib
+          root=pathlib.Path("tests/research_finite_contracts")
+          assert not root.exists()
+          root.mkdir()
+          cases=json.loads(pathlib.Path("/mnt/rattle-research/cases.json").read_text())
+          assert len(cases)==10 and sum(len(c["rows"]) for c in cases)==486
+          for c in cases:
+              n=c["name"]
+              assert c["body"].count(c["needle"])==1
+              d=root/n
+              (d/"src").mkdir(parents=True)
+              (d/"specs").mkdir()
+              (d/"proofs").mkdir()
+              (d/"BUILD.bazel").write_text('load("//bazel:rules.bzl", "rattle_library", "rattle_test")\nrattle_library(name = "'+n+'", deps = ["//library/std"])\nrattle_test(name = "'+n+'_test", size = "small", crate = ":'+n+'")\n')
+              args=c["args"]
+              bounds=" × ".join("("+a+" < "+str(b)+")" for a,b in zip(args,c["limits"]))
+              sig=", ".join(a+": u8" for a in args)
+              spec="from Prim.Native.Nat use ℕ, ◌+◌\nfrom native.Bool use ltb\nfrom std.Bool use cond\n\nabbrev pub expected : "+" → ".join(["ℕ"]*(len(args)+1))+"\nexpected "+" ".join(args)+" = "+c["spec"]+"\n"
+              proof="from RattleGenerated.Prelude use ThisTarget\nmod proofs ⦃this_target : ThisTarget⦄ where\n\npub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n"
+              (d/"specs/Lib.antt").write_text(spec)
+              (d/"proofs/Lib.antt").write_text(proof)
+              source="#[total]\npub fn evaluate("+sig+") -> u8\n    requires { "+bounds+" }\n    ensures { result ≡ specs.expected "+" ".join(args)+" }\n{\n"+c["body"]+"\n}\n"
+              for i in range(0,len(c["rows"]),8):
+                  source+="\n#[test]\nfn cases_"+str(i)+"() {\n"
+                  for inputs,expected in c["rows"][i:i+8]:
+                      source+="    assert!(evaluate("+", ".join(map(str,inputs))+") == "+str(expected)+");\n"
+                  source+="}\n"
+              positive=d/"src/lib.rt"
+              positive.write_text(source)
+              scratch=pathlib.Path("/mnt/rattle-research")/n
+              scratch.mkdir()
+              (scratch/"positive.rt").write_text(source)
+              (scratch/"mutant.rt").write_text(source.replace(c["needle"],c["replacement"],1))
+              print("CASE_FIXED",n,"states",len(c["rows"]),"test_functions",(len(c["rows"])+7)//8,"witness",c["witness"])
+          PY
+      - name: Evaluate all ten cases, preserving individual outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /mnt/rattle-research/source/rattle
+          cleanhome=/mnt/rattle-research/home
+          bazel_cmd=(env -i HOME="$cleanhome" PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" LANG=C RUSTUP_HOME="$cleanhome/rustup" CARGO_HOME="$cleanhome/cargo" bazel --output_user_root=/mnt/rattle-research/bazel)
+          failures=0
+          first=1
+          for n in permit release_gate weighted typed_edge publish_gate tenant_gate provider_gate mission_gate budget_gate recovery_gate; do
+            d=tests/research_finite_contracts/$n
+            scratch=/mnt/rattle-research/$n
+            sha256sum "$d/BUILD.bazel" "$d/specs/Lib.antt" "$d/proofs/Lib.antt" >"$scratch/fixed.sha256"
+            sha256sum "$d/src/lib.rt"; cat "$scratch/fixed.sha256"
+            minutes=5
+            if [[ "$first" == 1 ]]; then minutes=22; first=0; fi
+            set +e
+            timeout --kill-after=1m "${minutes}m" "${bazel_cmd[@]}" test --define checked=off --nocache_test_results --test_output=all "//$d:${n}_test" >"$scratch/positive.log" 2>&1
+            rc=$?
+            set -e
+            cat "$scratch/positive.log"
+            echo "POSITIVE_CASE $n EXIT=$rc"
+            if [[ "$rc" != 0 ]]; then
+              echo "CASE_UNQUALIFIED $n positive failed; negative skipped"
+              failures=$((failures+1))
+              continue
+            fi
+            cp "$scratch/mutant.rt" "$d/src/lib.rt"
+            sha256sum -c "$scratch/fixed.sha256"
+            diff -u "$scratch/positive.rt" "$d/src/lib.rt" || test "$?" -eq 1
+            set +e
+            timeout --kill-after=1m 4m "${bazel_cmd[@]}" build --define checked=off "//$d:$n" >"$scratch/negative.log" 2>&1
+            rc=$?
+            set -e
+            cat "$scratch/negative.log"
+            cp "$scratch/positive.rt" "$d/src/lib.rt"
+            cmp "$scratch/positive.rt" "$d/src/lib.rt"
+            echo "NEGATIVE_CASE $n EXIT=$rc"
+            if [[ "$rc" -ne 1 ]] || ! grep -Fq 'the goal does not follow' "$scratch/negative.log" || ! grep -Fq 'evaluate-ensures-as-written' "$scratch/negative.log"; then
+              echo "CASE_UNQUALIFIED $n negative lacks exact expected proof rejection"
+              failures=$((failures+1))
+              continue
+            fi
+            echo "CASE_CANDIDATE $n (manual review of actual counterexample and tests required)"
+          done
+          echo "BATCH_UNQUALIFIED_COUNT=$failures"
+          test "$failures" -eq 0
+      - name: Release only this job's temporary swap
+        if: always()
+        shell: bash
+        run: |
+          if grep -Fq /mnt/rattle-research.swap /proc/swaps; then sudo swapoff /mnt/rattle-research.swap; fi
+          if test -f /mnt/rattle-research.swap; then sudo rm /mnt/rattle-research.swap; fi
